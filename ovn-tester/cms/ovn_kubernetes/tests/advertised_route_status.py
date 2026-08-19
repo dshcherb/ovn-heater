@@ -19,6 +19,7 @@ AdvertisedRouteStatusCfg = namedtuple(
     [
         'n_advertisers',
         'n_lbs',
+        'n_advertised_lbs',
         'n_backends',
         'batch_size',
         'timeout_s',
@@ -45,6 +46,9 @@ class AdvertisedRouteStatus(AdvertisedRouteWorkload):
         workload_config = AdvertisedRouteStatusCfg(
             n_advertisers=test_config.get('n_advertisers', 1),
             n_lbs=test_config.get('n_lbs', 100),
+            n_advertised_lbs=test_config.get(
+                'n_advertised_lbs', test_config.get('n_lbs', 100)
+            ),
             n_backends=test_config.get('n_backends', 4),
             batch_size=test_config.get('batch_size', 500),
             timeout_s=test_config.get('timeout_s', 600),
@@ -60,7 +64,7 @@ class AdvertisedRouteStatus(AdvertisedRouteWorkload):
         super().__init__(config, clusters, global_cfg, workload_config)
 
     def distributed_lbs(self):
-        return self.config.n_lbs if self.config.distributed else 0
+        return self.config.n_advertised_lbs if self.config.distributed else 0
 
     def route_rows(self, n_distributed=None):
         if not self.config.advertise:
@@ -68,7 +72,7 @@ class AdvertisedRouteStatus(AdvertisedRouteWorkload):
         n_distributed = (
             self.distributed_lbs() if n_distributed is None else n_distributed
         )
-        n_centralized = self.config.n_lbs - n_distributed
+        n_centralized = self.config.n_advertised_lbs - n_distributed
         return self.config.n_advertisers * (
             n_centralized + n_distributed * self.config.n_backends
         )
@@ -122,7 +126,7 @@ class AdvertisedRouteStatus(AdvertisedRouteWorkload):
         n_distributed = (
             self.distributed_lbs() if n_distributed is None else n_distributed
         )
-        n_centralized = self.config.n_lbs - n_distributed
+        n_centralized = self.config.n_advertised_lbs - n_distributed
         if not online:
             return n_centralized, 0
         n_active = self.config.n_sparse_lbs if sparse else n_distributed
@@ -341,9 +345,9 @@ class AdvertisedRouteStatus(AdvertisedRouteWorkload):
     def transition_sparse_distributed(self, cluster, distributed):
         action = 'restore' if distributed else 'disable'
         n_distributed = (
-            self.config.n_lbs
+            self.config.n_advertised_lbs
             if distributed
-            else self.config.n_lbs - self.config.n_sparse_lbs
+            else self.config.n_advertised_lbs - self.config.n_sparse_lbs
         )
         engine_runs = self.engine_runs(cluster)
         status_ids = self.status_ids(cluster)
