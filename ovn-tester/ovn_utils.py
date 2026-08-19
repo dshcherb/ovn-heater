@@ -3,6 +3,7 @@ import netaddr
 import select
 import ovn_exceptions
 import time
+from collections import Counter
 from collections import namedtuple
 from functools import partial
 from typing import Dict, List, Optional
@@ -494,6 +495,12 @@ class OvnNbctl:
         log.info(f'Setting gw chassis {chassis} for router port {rp.name}')
         self.idl.lrp_set_gateway_chassis(rp.name, chassis, priority).execute()
 
+    def lr_port_set_options(self, rp: LRPort, options: Dict):
+        str_options = dict((k, str(v)) for k, v in options.items())
+        self.idl.db_add(
+            "Logical_Router_Port", rp.name, "options", str_options
+        ).execute()
+
     def ls_add(
         self,
         name: str,
@@ -784,8 +791,53 @@ class OvnNbctl:
         vips = dict((k, ",".join(v)) for k, v in vips.items())
         self.idl.db_set("Load_Balancer", lb.uuid, ("vips", vips)).execute()
 
+    def lb_set_options(self, lb: LoadBalancer, options: Dict):
+        str_options = dict((k, str(v)) for k, v in options.items())
+        self.idl.db_add(
+            "Load_Balancer", lb.uuid, "options", str_options
+        ).execute()
+
+    def lb_set_options_batch(
+        self, lbs: List[LoadBalancer], options: Dict, batch_size: int = 500
+    ):
+        str_options = dict((k, str(v)) for k, v in options.items())
+        for i in range(0, len(lbs), batch_size):
+            with self.idl.transaction(check_error=True) as txn:
+                for lb in lbs[i : i + batch_size]:
+                    txn.add(
+                        self.idl.db_set(
+                            "Load_Balancer",
+                            lb.uuid,
+                            ("options", str_options),
+                        )
+                    )
+
+    def lb_add_ip_port_mapping(
+        self,
+        lb: LoadBalancer,
+        endpoint_ip,
+        port_name: str,
+        source_ip,
+    ):
+        self.idl.lb_add_ip_port_mapping(
+            lb.uuid, str(endpoint_ip), port_name, str(source_ip)
+        ).execute()
+
+    def lb_add_health_checks(
+        self, checks, options: Dict, batch_size: int = 500
+    ):
+        for i in range(0, len(checks), batch_size):
+            with self.idl.transaction(check_error=True) as txn:
+                for lb, vip in checks[i : i + batch_size]:
+                    txn.add(
+                        self.idl.lb_add_health_check(lb.uuid, vip, **options)
+                    )
+
     def lb_clear_vips(self, lb: LoadBalancer):
         self.idl.db_clear("Load_Balancer", lb.uuid, "vips").execute()
+
+    def lb_del(self, lb: LoadBalancer):
+        self.idl.lb_del(lb.uuid, if_exists=True).execute()
 
     def lb_add_to_routers(self, lb: LoadBalancer, routers: List[LRouter]):
         with self.idl.transaction(check_error=True) as txn:
@@ -846,6 +898,10 @@ class BaseOvnSbIdl(connection.OvsdbIdl):
         helper = idlutils.get_schema_helper(connection_string, cls.schema)
         helper.register_table('Chassis')
         helper.register_table('Connection')
+        helper.register_table('Advertised_Route')
+        helper.register_table('Service_Monitor')
+        if 'Advertised_Route_Status' in helper.schema_json['tables']:
+            helper.register_table('Advertised_Route_Status')
         return cls(connection_string, helper)
 
 
@@ -878,6 +934,198 @@ class OvnSbctl:
         cmd = self.idl.db_find_rows("Chassis", ("name", "=", chassis))
         cmd.execute()
         return len(cmd.result) == 1
+
+    def _snapshot(self, table: str, row_to_value):
+        if table not in self.idl.tables:
+            raise ovn_exceptions.OvnInvalidConfigException(
+                f'Southbound table {table} is not available'
+            )
+        with self.idl.ovsdb_connection.lock:
+            return [
+                row_to_value(row)
+                for row in self.idl.tables[table].rows.values()
+            ]
+
+    @staticmethod
+    def _ref_uuid(ref):
+        return getattr(ref, 'uuid', ref)
+
+    def has_table(self, table: str) -> bool:
+        return table in self.idl.tables
+
+    def advertised_lb_routes(self, route_subnet=None):
+        routes = self._snapshot(
+            'Advertised_Route',
+            lambda row: (
+                row.uuid,
+                row.ip_prefix,
+                row.external_ids.get('source'),
+            ),
+        )
+        return [
+            (uuid, ip_prefix)
+            for uuid, ip_prefix, source in routes
+            if (
+                source == 'lb' or (source is None and route_subnet is not None)
+            )
+            and (
+                route_subnet is None
+                or netaddr.IPNetwork(ip_prefix).ip in route_subnet
+            )
+        ]
+
+    def advertised_lb_route_count(self, route_subnet=None) -> int:
+        return len(self.advertised_lb_routes(route_subnet))
+
+    def service_monitor_summary(self):
+        monitors = self._snapshot(
+            'Service_Monitor',
+            lambda row: (
+                tuple(row.type) if isinstance(row.type, list) else (row.type,),
+                (
+                    row.status[0]
+                    if isinstance(row.status, list) and row.status
+                    else (None if isinstance(row.status, list) else row.status)
+                ),
+            ),
+        )
+        statuses = Counter(
+            status
+            for monitor_type, status in monitors
+            if 'load-balancer' in monitor_type
+        )
+        return sum(statuses.values()), statuses
+
+    def service_monitor_count(self) -> int:
+        return self.service_monitor_summary()[0]
+
+    def advertised_route_status_summary(
+        self, chassis_names, route_subnet=None
+    ):
+        if not self.has_table('Advertised_Route_Status'):
+            return 0, Counter(), 0
+
+        chassis_names = set(chassis_names)
+        route_uuids = {
+            uuid for uuid, _ in self.advertised_lb_routes(route_subnet)
+        }
+        rows = [
+            row
+            for row in self._snapshot(
+                'Advertised_Route_Status',
+                lambda row: (
+                    row.chassis_name,
+                    self._ref_uuid(row.advertised_route_uuid),
+                    row.desired_status,
+                    row.operational_status,
+                    frozenset(row.withdrawal_reasons.items()),
+                    bool(row.error),
+                ),
+            )
+            if row[0] in chassis_names and row[1] in route_uuids
+        ]
+        states = Counter(
+            (desired, operational, reasons)
+            for _, _, desired, operational, reasons, _ in rows
+        )
+        errors = sum(error for *_, error in rows)
+        return len(rows), states, errors
+
+    def advertised_route_status_ids(self, chassis_names, route_subnet=None):
+        if not self.has_table('Advertised_Route_Status'):
+            return frozenset()
+
+        chassis_names = set(chassis_names)
+        route_uuids = {
+            uuid for uuid, _ in self.advertised_lb_routes(route_subnet)
+        }
+        return frozenset(
+            (row_uuid, route_uuid)
+            for row_uuid, chassis_name, route_uuid in self._snapshot(
+                'Advertised_Route_Status',
+                lambda row: (
+                    row.uuid,
+                    row.chassis_name,
+                    self._ref_uuid(row.advertised_route_uuid),
+                ),
+            )
+            if chassis_name in chassis_names and route_uuid in route_uuids
+        )
+
+    def wait_for_advertised_route_state(
+        self,
+        chassis_names,
+        expected_routes: int,
+        expected_statuses: Optional[int],
+        expected_monitors: int,
+        expected_states=None,
+        expected_monitor_states=None,
+        timeout_s: int = 600,
+        route_subnet=None,
+    ) -> float:
+        start = time.perf_counter()
+        deadline = start + timeout_s
+        if expected_states is not None:
+            expected_states = Counter(expected_states)
+        if expected_monitor_states is not None:
+            expected_monitor_states = Counter(expected_monitor_states)
+        last = None
+        while time.perf_counter() < deadline:
+            n_routes = self.advertised_lb_route_count(route_subnet)
+            n_monitors, monitor_states = self.service_monitor_summary()
+            if expected_statuses is None and expected_states is None:
+                n_statuses, states, n_errors = None, Counter(), 0
+            else:
+                (
+                    n_statuses,
+                    states,
+                    n_errors,
+                ) = self.advertised_route_status_summary(
+                    chassis_names, route_subnet
+                )
+            last = (
+                n_routes,
+                n_statuses,
+                n_monitors,
+                monitor_states,
+                states,
+                n_errors,
+            )
+            if (
+                n_routes == expected_routes
+                and (
+                    expected_statuses is None
+                    or n_statuses == expected_statuses
+                )
+                and n_monitors == expected_monitors
+                and (
+                    expected_monitor_states is None
+                    or monitor_states == expected_monitor_states
+                )
+                and (expected_states is None or states == expected_states)
+                and n_errors == 0
+            ):
+                return time.perf_counter() - start
+            time.sleep(0.1)
+
+        observed = (
+            'nothing observed'
+            if last is None
+            else (
+                f'routes={last[0]}, statuses={last[1]}, '
+                f'monitors={last[2]}, monitor states={last[3]}, '
+                f'states={last[4]}, errors={last[5]}'
+            )
+        )
+        raise ovn_exceptions.OvnStatusTimeoutException(
+            'Timed out waiting for advertised route state: '
+            f'expected routes={expected_routes}, '
+            f'statuses={expected_statuses}, '
+            f'monitors={expected_monitors}, '
+            f'monitor states={expected_monitor_states}, '
+            f'states={expected_states}, errors=0. '
+            f'last observed: {observed}'
+        )
 
 
 class NBIcIdl(nb_ic_impl_idl.OvnIcNbApiIdlImpl, Backend):

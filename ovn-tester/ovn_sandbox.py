@@ -154,3 +154,18 @@ class Sandbox:
             out = SSH.printable_result(out)
             if len(out):
                 log.info(out)
+
+    def run_output(
+        self,
+        cmd: str = "",
+        raise_on_error: bool = False,
+        timeout: int = DEFAULT_SANDBOX_TIMEOUT,
+    ) -> str:
+        stdout = StringIO()
+        self.run(
+            cmd=cmd,
+            stdout=stdout,
+            raise_on_error=raise_on_error,
+            timeout=timeout,
+        )
+        return stdout.getvalue()

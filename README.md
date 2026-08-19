@@ -256,6 +256,87 @@ Scenarios are defined in `ovn-tester/ovn_tester.py` and are configurable
 through YAML files.  Sample scenario configurations are available in
 `test-scenarios/*.yml`.
 
+The advertised-route scenarios exercise load-balancer route advertisement
+and per-chassis status publication.  They measure initial centralized
+population, the transition to distributed advertisement, sparse load
+balancer option changes, bulk and sparse monitor transitions, an unchanged
+full recompute, a Southbound database reconnect, and final cleanup.  Each
+phase checks the Service_Monitor state, southbound routes and kernel routes
+before recording its convergence time.  The reconnect phase waits for every
+advertising controller to process the fresh IDL contents.  Distributed
+profiles also check Advertised_Route_Status when `verify_status` is enabled.
+Status row identities must remain stable across monitor state changes,
+unchanged recomputes and Southbound reconnects.  Sparse option changes must
+not replace status rows for unaffected routes.
+
+The supplied profiles are:
+
+| Configuration | Mode | Purpose |
+| --- | --- | --- |
+| `ovn-advertised-route-status-smoke.yml` | distributed | 8-row CI check |
+| `ovn-advertised-route-status.yml` | distributed | 800-row baseline |
+| `ovn-advertised-route-status-1000.yml` | distributed | 8000-row scale run with status verification |
+| `ovn-advertised-route-centralized-1000.yml` | centralized | 1000-LB centralized advertisement control |
+| `ovn-advertised-route-feature-disabled-1000.yml` | disabled | 1000-LB feature-disabled control |
+| `ovn-advertised-route-distributed-compare.yml` | distributed | 8000-row old/new comparison without status-table assertions |
+
+The centralized control and distributed comparison use the same 1000 LBs,
+4 backends per LB and 4000 Service_Monitor rows.  A centralized LB produces
+one Advertised_Route per advertising chassis and VIP.  A distributed LB
+produces one route per advertising chassis, VIP and backend.  The resulting
+route counts are 2000 and 8000 respectively with the supplied two-chassis
+topology.
+
+Run the smoke check after functional changes:
+
+```
+./do.sh run test-scenarios/ovn-advertised-route-status-smoke.yml \
+    advertised-route-status-smoke
+```
+
+To measure the effect on centralized load balancers, run
+`ovn-advertised-route-centralized-1000.yml` several times on the same host
+with the OVN revision immediately before the change and with the candidate
+revision.  This is an enabled-feature comparison and can include work needed
+to maintain forwarding routes.  Use `ovn-advertised-route-feature-disabled-1000.yml`
+as the no-impact control without enabling dynamic routing or setting
+load-balancer route advertisement options.  Compare topology mutation,
+monitor convergence, unchanged recompute and cleanup counters.
+
+The distributed profiles create the same topology in centralized mode first.
+They then measure the full transition to distributed advertisement and
+repeated changes to a small LB subset.  These phases cover the northd paths
+that change router distribution mode and update per-backend route rows.  The
+bulk and sparse monitor phases cover controller reconciliation when backend
+health changes.  The Southbound reconnect phase covers controller monitor
+resynchronization without changing the desired route state.  It also checks
+that Advertised_Route_Status rows are not deleted and recreated.
+
+Use `ovn-advertised-route-distributed-compare.yml` to compare two revisions
+that each implement distributed LB advertisement when only the newer one has
+Advertised_Route_Status.  Status verification is disabled on both sides so
+the two runs use the same convergence conditions.  Service_Monitor state,
+controller engine runs, Advertised_Route rows and kernel routes remain
+checked.
+
+For regression testing between revisions that both have
+Advertised_Route_Status, use `ovn-advertised-route-status-1000.yml`.  Run each
+revision at least ten times on the same otherwise idle host.  Reduce repeated
+measurements of a counter within one run to their median, then compare the
+resulting per-run samples with a statistical comparison tool such as
+`benchstat`.
+
+Treat a result as a possible regression when it is statistically significant,
+at least 10 percent slower, and at least 0.1 seconds slower.  Confirm a flagged
+result with the revision order reversed before drawing a conclusion.  A failed
+state or row-count check is a correctness failure regardless of timing.  Keep
+the collected process statistics when investigating a change in wall-clock
+results.  For process CPU, subtract the first `cpu_seconds` sample from the
+last sample for each PID, sum the deltas by process instance, and compare the
+per-run totals.  Sampled CPU percentage is useful for finding bursts but not
+for comparing total work.  The CI smoke test checks correctness, but shared CI
+hosts should not enforce performance thresholds.
+
 ## Scenario execution
 
 ```
@@ -281,11 +362,29 @@ consist of:
 - an `installer-log` where the ouptut of the `./do.sh install` command is
   stored.
 - html reports
+- JSON reports
 - a copy of the `hosts` ansible inventory used for the test.
 - OVN container logs (i.e., ovn-northd, ovn-controller, ovs-vswitchd,
   ovsdb-server logs).
 - physical nodes journal files.
 - perf sampling results if enabled
+
+Each `*-report.json` file uses this format:
+
+```json
+{
+  "version": 1,
+  "test_name": "density_light_startup",
+  "measurements": [
+    {
+      "counter": "Iteration Total",
+      "iteration": 0,
+      "seconds": 1.25,
+      "failed": false
+    }
+  ]
+}
+```
 
 ## Example: run 20 nodes "density light"
 
@@ -306,6 +405,7 @@ Results will be stored in `~ovn-heater/test_results/test-20-density-light*/`:
 - `hosts`: the autogenerated ansible host inventory.
 - `logs`: the OVN container logs and journal files from each physical node.
 - `*html`: the html reports for each of the scenarios run.
+- `*-report.json`: the raw timing measurements used by the reports.
 
 ## Example: run 20 nodes "density heavy"
 
@@ -328,6 +428,7 @@ Results will be stored in `~ovn-heater/test_results/test-20-density-heavy*/`:
 - `hosts`: the autogenerated ansible host inventory.
 - `logs`: the OVN container logs and journal files from each physical node.
 - `*html`: the html reports for each of the scenarios run.
+- `*-report.json`: the raw timing measurements used by the reports.
 
 ## Example: run 20 nodes "cluster density"
 
@@ -352,6 +453,7 @@ Results will be stored in `~ovn-heater/test_results/test-20-cluster-density*/`:
 - `hosts`: the autogenerated ansible host inventory.
 - `logs`: the OVN container logs and journal files from each physical node.
 - `*html`: the html reports for each of the scenarios run.
+- `*-report.json`: the raw timing measurements used by the reports.
 
 ## Scenario execution with DBs in standalone mode
 

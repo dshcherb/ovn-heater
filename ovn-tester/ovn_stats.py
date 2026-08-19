@@ -1,5 +1,7 @@
 import collections
+import contextlib
 import functools
+import json
 import numpy
 import ovn_context
 import ovn_exceptions
@@ -8,6 +10,7 @@ import plotly.express as px
 import time
 
 timed_functions = collections.defaultdict(list)
+observations = collections.defaultdict(list)
 
 
 def timeit(func):
@@ -30,6 +33,7 @@ def timeit(func):
 
 def clear():
     timed_functions.clear()
+    observations.clear()
 
 
 def add(fname, duration, failed):
@@ -40,10 +44,30 @@ def add(fname, duration, failed):
     timed_functions[(fname, iteration)].append(elem)
 
 
+def observe(name, value, unit):
+    iteration = ovn_context.active_context.iteration
+    observations[(name, iteration, unit)].append(value)
+
+
+@contextlib.contextmanager
+def measure(name):
+    start = time.perf_counter()
+    failed = False
+    try:
+        yield
+    except Exception:
+        failed = True
+        raise
+    finally:
+        add(name, time.perf_counter() - start, failed)
+
+
 def report(test_name, brief=False):
     all_stats = collections.defaultdict(list)
     fail_stats = collections.defaultdict(list)
     chart_stats = collections.defaultdict(list)
+    raw_measurements = []
+    raw_observations = []
     headings = [
         'Min (s)',
         'Median (s)',
@@ -59,11 +83,43 @@ def report(test_name, brief=False):
         for (d, r) in measurements:
             all_stats[f].append(d)
             chart_stats[f].append([f'{i}', f, d])
+            raw_measurements.append(
+                {
+                    'counter': f,
+                    'iteration': i,
+                    'seconds': d,
+                    'failed': r,
+                }
+            )
             if r:
                 fail_stats[f].append(i)
 
+    for (name, iteration, unit), values in observations.items():
+        for value in values:
+            raw_observations.append(
+                {
+                    'counter': name,
+                    'iteration': iteration,
+                    'value': value,
+                    'unit': unit,
+                }
+            )
+
     if len(all_stats.items()) == 0:
         return
+
+    with open(f'{test_name}-report.json', 'w') as report_file:
+        json.dump(
+            {
+                'version': 1,
+                'test_name': test_name,
+                'measurements': raw_measurements,
+                'observations': raw_observations,
+            },
+            report_file,
+            indent=2,
+        )
+        report_file.write('\n')
 
     all_avgs = []
     all_f = []
@@ -85,10 +141,14 @@ def report(test_name, brief=False):
 
     df = pd.DataFrame(all_avgs, index=all_f, columns=headings)
     stats_html = df.to_html()
+    observations_html = ''
+    if raw_observations:
+        observations_html = pd.DataFrame(raw_observations).to_html(index=False)
 
     with open(f'{test_name}-report.html', 'w') as report_file:
         report_file.write('<html>')
         report_file.write(stats_html)
+        report_file.write(observations_html)
 
         if brief:
             report_file.write('</html>')

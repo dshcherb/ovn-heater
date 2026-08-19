@@ -274,6 +274,14 @@ cmd_prepare() {
     # Verify key dependencies are installed.
     vm_ssh "which git ansible podman"
 
+    # VRF is shipped separately from the base kernel in cloud images.
+    if [ "${OS_TYPE}" = "ubuntu" ]; then
+        vm_ssh "apt-get install -y linux-modules-extra-\$(uname -r)"
+    else
+        vm_ssh "dnf install -y kernel-modules-extra-\$(uname -r)"
+    fi
+    vm_ssh "modprobe vrf"
+
     # Reset cloud-init state so it re-runs on the next boot to
     # inject per-job SSH keys.
     vm_ssh "cloud-init clean"
@@ -325,6 +333,9 @@ cmd_run() {
     # Grow the root filesystem (COW overlay inherits the resized disk).
     vm_ssh "growpart /dev/vda 1 || true"
     vm_ssh "resize2fs /dev/vda1 || xfs_growfs / || true"
+
+    # Distributed route tests create VRF devices inside the containers.
+    vm_ssh "modprobe vrf"
 
     # Use the VM's known IP for the CI host address.
     local ci_host="${VM_GUEST_IP}"
@@ -390,6 +401,15 @@ cmd_run() {
 
     # Run tests.
     vm_ssh "cd /root/ovn-heater && \
+            . runtime/venv/bin/activate && \
+            PYTHONPATH=ovn-fake-multinode-utils python3 -m unittest \
+                discover -s ovn-fake-multinode-utils/unit_tests -v"
+
+    vm_ssh "podman run --rm ovn/ovn-tester sh -c \
+                'cd /ovn-tester && PYTHONPATH=. python3 -m unittest \
+                discover -s unit_tests -v'"
+
+    vm_ssh "cd /root/ovn-heater && \
             export PHYS_DEPLOYMENT=${phys} && \
             ./do.sh run test-scenarios/ovn-low-scale.yml low-scale"
 
@@ -397,6 +417,12 @@ cmd_run() {
             export PHYS_DEPLOYMENT=${phys} && \
             ./do.sh run \
                 test-scenarios/ovn-low-scale-ic.yml low-scale-ic"
+
+    vm_ssh "cd /root/ovn-heater && \
+            export PHYS_DEPLOYMENT=${phys} && \
+            ./do.sh run \
+                test-scenarios/ovn-advertised-route-status-smoke.yml \
+                advertised-route-status-smoke"
 
     vm_ssh "cd /root/ovn-heater && \
             export PHYS_DEPLOYMENT=${phys} && \
