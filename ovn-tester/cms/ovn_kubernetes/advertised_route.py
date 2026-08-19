@@ -27,10 +27,13 @@ class AdvertisedRouteWorkload(ExtCmd):
         if (
             self.config.n_advertisers < 1
             or self.config.n_lbs < 1
+            or self.config.n_advertised_lbs < 1
+            or self.config.n_advertised_lbs > self.config.n_lbs
             or self.config.n_backends < 1
             or self.config.batch_size < 1
             or self.config.n_sparse_lbs < 1
             or self.config.n_sparse_lbs > self.config.n_lbs
+            or self.config.n_sparse_lbs > self.config.n_advertised_lbs
             or self.config.n_sparse_iterations < 1
             or self.config.health_check_interval_s < 1
             or DEFAULT_BACKEND_PORT + self.config.n_lbs > MAX_BACKEND_PORT
@@ -86,6 +89,11 @@ class AdvertisedRouteWorkload(ExtCmd):
             'dynamic-routing-advertise': 'true',
         }
 
+    def initial_lb_options(self, distributed, advertise):
+        if self.config.advertise and not advertise:
+            return {'dynamic-routing-advertise': 'false'}
+        return self.lb_options(distributed, advertise)
+
     def create_load_balancers(self, cluster, distributed=False):
         backends = cluster.provision_ports(
             self.config.n_backends, passive=False
@@ -104,7 +112,10 @@ class AdvertisedRouteWorkload(ExtCmd):
                 protocols=['tcp'],
             )
             lb_row = ovn_lb.lbs[0]
-            options = self.lb_options(distributed, self.config.advertise)
+            advertise = (
+                self.config.advertise and i < self.config.n_advertised_lbs
+            )
+            options = self.initial_lb_options(distributed, advertise)
             if options:
                 cluster.nbctl.lb_set_options(lb_row, options)
             ovn_lb.add_vip(
@@ -134,7 +145,7 @@ class AdvertisedRouteWorkload(ExtCmd):
         )
 
     def set_load_balancers_distributed(self, cluster, distributed, n_lbs=None):
-        n_lbs = self.config.n_lbs if n_lbs is None else n_lbs
+        n_lbs = self.config.n_advertised_lbs if n_lbs is None else n_lbs
         lb_rows = [
             ovn_lb.lbs[0] for ovn_lb in self.load_balancers[cluster][:n_lbs]
         ]

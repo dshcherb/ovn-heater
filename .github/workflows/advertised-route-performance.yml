@@ -1,0 +1,165 @@
+name: Advertised Route Performance
+
+on:
+  push:
+    branches:
+    - advertised-route-perf-gha
+  workflow_dispatch:
+    inputs:
+      repetitions:
+        description: Repetitions for the 1000 LB scenarios
+        required: true
+        default: '2'
+        type: choice
+        options:
+        - '1'
+        - '2'
+        - '3'
+      order:
+        description: Revision order within each runner
+        required: true
+        default: baseline-first
+        type: choice
+        options:
+        - baseline-first
+        - candidate-first
+      include_40000:
+        description: Run one 40000 status row comparison per revision
+        required: true
+        default: false
+        type: boolean
+
+env:
+  dependencies: >-
+    qemu-system-x86 qemu-utils genisoimage rsync openssh-client xz-utils
+  PERF_OVN_REPO: https://github.com/dshcherb/ovn.git
+
+concurrency:
+  group: advertised-route-performance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - comparison: service-monitor-index
+          baseline_ref: benchmark/service-monitor-index
+          candidate_ref: benchmark/service-monitor-hash
+          scenarios: >-
+            test-scenarios/ovn-advertised-route-feature-disabled-1000.yml,
+            test-scenarios/ovn-advertised-route-distributed-compare.yml,
+            test-scenarios/ovn-advertised-route-sparse-gates-1000.yml
+          once_scenario: ''
+        - comparison: status-publication
+          baseline_ref: benchmark/route-status-disabled
+          candidate_ref: benchmark/route-status-enabled
+          scenarios: >-
+            test-scenarios/ovn-advertised-route-distributed-compare.yml
+          once_scenario: >-
+            test-scenarios/ovn-advertised-route-distributed-compare-5000.yml
+
+    name: ${{ matrix.comparison }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+
+    steps:
+    - name: checkout
+      uses: actions/checkout@v5
+
+    - name: record host environment
+      run: |
+        {
+          date -u '+UTC: %Y-%m-%dT%H:%M:%SZ'
+          uname -a
+          lscpu
+          free -h
+          df -h
+        } > host-environment.txt
+
+    - name: enable KVM access
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+          | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+
+    - name: update APT cache
+      run: sudo timeout 5m apt update || true
+
+    - name: install host dependencies
+      run: |
+        for attempt in 1 2; do
+          if sudo timeout 5m env DEBIAN_FRONTEND=noninteractive \
+              apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=60 \
+              install -y ${{ env.dependencies }}; then
+            exit 0
+          fi
+          sudo dpkg --configure -a || true
+          sudo timeout 5m apt update || true
+        done
+        exit 1
+
+    - name: generate image cache key
+      id: gen_key
+      run: |
+        key="ubuntu-perf-"
+        key+="${{ hashFiles('.ci/ci.sh',
+                            '.github/workflows/advertised-route-performance.yml') }}"
+        echo "key=${key}" >> "$GITHUB_OUTPUT"
+
+    - name: restore image cache
+      id: image_cache
+      uses: actions/cache@v6
+      with:
+        path: ubuntu-ci.qcow2
+        key: ${{ steps.gen_key.outputs.key }}
+
+    - name: prepare VM image
+      if: steps.image_cache.outputs.cache-hit != 'true'
+      env:
+        OS_TYPE: ubuntu
+      run: ./.ci/ci.sh prepare
+
+    - name: restore runtime cache
+      uses: actions/cache@v6
+      with:
+        path: runtime-cache
+        key: >-
+          advertised-route-perf-${{ matrix.comparison }}-${{ github.sha }}
+        restore-keys: |
+          advertised-route-perf-${{ matrix.comparison }}-
+
+    - name: run paired comparison
+      env:
+        OS_TYPE: ubuntu
+        PERF_COMPARISON: ${{ matrix.comparison }}
+        PERF_BASELINE_REF: ${{ matrix.baseline_ref }}
+        PERF_CANDIDATE_REF: ${{ matrix.candidate_ref }}
+        PERF_SCENARIOS: ${{ matrix.scenarios }}
+        PERF_ONCE_SCENARIOS: >-
+          ${{ inputs.include_40000 && matrix.once_scenario || '' }}
+        PERF_REPETITIONS: ${{ inputs.repetitions || '2' }}
+        PERF_ORDER: ${{ inputs.order || 'baseline-first' }}
+      run: ./.ci/ci.sh perf
+
+    - name: summarize comparison
+      if: always()
+      run: |
+        if test -f test_results/perf-runs.tsv; then
+          python3 .ci/summarize-advertised-route-perf.py test_results
+          cat test_results/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: upload results
+      if: always()
+      uses: actions/upload-artifact@v5
+      with:
+        name: advertised-route-perf-${{ matrix.comparison }}
+        retention-days: 90
+        path: |
+          test_results/**
+          host-environment.txt
+          vm-console.log
+          cloud-init-output.log
