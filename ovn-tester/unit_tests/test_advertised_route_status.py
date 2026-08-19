@@ -89,6 +89,22 @@ class AdvertisedRouteStatusTest(unittest.TestCase):
             AdvertisedRouteStatus.lb_options(False, advertise=False), {}
         )
 
+    def test_subset_advertisement_keeps_all_service_monitors(self):
+        test = self.make_test(n_advertised_lbs=2)
+
+        self.assertEqual(test.expected_counts(), (12, 15))
+        self.assertEqual(test.status_rows(), 12)
+        self.assertEqual(test.monitor_state(False), {'offline': 15})
+        self.assertEqual(test.expected_counts(n_distributed=1), (8, 15))
+        self.assertEqual(
+            test.initial_lb_options(False, advertise=False),
+            {'dynamic-routing-advertise': 'false'},
+        )
+
+    def test_sparse_subset_must_fit_advertised_subset(self):
+        with self.assertRaises(ovn_exceptions.OvnInvalidConfigException):
+            self.make_test(n_advertised_lbs=1)
+
     def test_distributed_feature_disabled_is_rejected(self):
         with self.assertRaises(ovn_exceptions.OvnInvalidConfigException):
             self.make_test(distributed=True, advertise=False)
@@ -105,6 +121,7 @@ class AdvertisedRouteStatusTest(unittest.TestCase):
         self.assertEqual(test.advertisers[cluster], cluster.worker_nodes)
         cluster.nbctl.lr_set_options.assert_not_called()
         cluster.nbctl.lr_port_set_options.assert_not_called()
+        self.assertEqual(test.initial_lb_options(False, advertise=False), {})
 
     def test_status_identity_check_detects_row_replacement(self):
         test = self.make_test()
@@ -250,6 +267,25 @@ class AdvertisedRouteStatusTest(unittest.TestCase):
             },
             test.config.batch_size,
         )
+
+    def test_set_load_balancers_distributed_defaults_to_advertised_subset(
+        self,
+    ):
+        test = self.make_test(n_advertised_lbs=2)
+        cluster = mock.Mock()
+        lb_rows = [
+            mock.sentinel.lb_0,
+            mock.sentinel.lb_1,
+            mock.sentinel.lb_2,
+        ]
+        test.load_balancers[cluster] = [
+            SimpleNamespace(lbs=[lb_row]) for lb_row in lb_rows
+        ]
+
+        test.set_load_balancers_distributed(cluster, True)
+
+        args = cluster.nbctl.lb_set_options_batch.call_args.args
+        self.assertEqual(args[0], lb_rows[:2])
 
     def test_listener_is_detached_from_persistent_shell(self):
         test = self.make_test()

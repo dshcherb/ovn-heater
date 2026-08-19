@@ -5,6 +5,7 @@
 #   ci.sh prepare   - Download a cloud image, install dependencies,
 #                      and compress it for caching.
 #   ci.sh run       - Boot the cached image and run the test suite.
+#   ci.sh perf      - Boot the cached image and run an A/B performance plan.
 #
 # Requires OS_TYPE (fedora or ubuntu) to be set.
 
@@ -358,6 +359,8 @@ cmd_run() {
     vm_ssh "sed -i \"s/<host>/${ci_host}/g\" \
                 /root/ovn-heater/physical-deployments/ci.yml"
 
+    local phys=/root/ovn-heater/physical-deployments/ci.yml
+
     # Restore runtime cache if available (container images, built sources).
     if [ -f "${TOPDIR}/runtime-cache/runtime.tar.gz" ]; then
         echo "Restoring runtime cache ..."
@@ -370,9 +373,29 @@ cmd_run() {
                     || true"
     fi
 
+    if [ "${CI_SUITE:-}" = "advertised-route-perf" ]; then
+        local perf_env=""
+        local name quoted
+        for name in PERF_COMPARISON PERF_OVN_REPO PERF_BASELINE_REF \
+                    PERF_CANDIDATE_REF PERF_SCENARIOS \
+                    PERF_ONCE_SCENARIOS PERF_REPETITIONS PERF_ORDER; do
+            printf -v quoted '%q' "${!name:-}"
+            perf_env+="${name}=${quoted} "
+        done
+        vm_ssh "cd /root/ovn-heater && \
+                PHYS_DEPLOYMENT=${phys} \
+                OS_BASE=ubuntu \
+                OS_IMAGE_OVERRIDE=ubuntu:rolling \
+                ${perf_env}./.ci/advertised-route-perf.sh"
+        vm_ssh "cd /root/ovn-heater && \
+                tar -czf /root/runtime.tar.gz runtime"
+        mkdir -p "${TOPDIR}/runtime-cache"
+        vm_rsync_from /root/runtime.tar.gz "${TOPDIR}/runtime-cache/"
+        return
+    fi
+
     # Set PHYS_DEPLOYMENT and run install.
     # On Ubuntu, use ubuntu-based ovn-fake-multinode images.
-    local phys=/root/ovn-heater/physical-deployments/ci.yml
     if [ "${OS_TYPE}" = "ubuntu" ]; then
         vm_ssh "cd /root/ovn-heater && \
                 export PHYS_DEPLOYMENT=${phys} && \
@@ -438,8 +461,9 @@ cmd_run() {
 case "${1:-}" in
     prepare) cmd_prepare ;;
     run)     cmd_run ;;
+    perf)    CI_SUITE=advertised-route-perf cmd_run ;;
     *)
-        echo "Usage: $0 <prepare|run>" >&2
+        echo "Usage: $0 <prepare|run|perf>" >&2
         exit 1
         ;;
 esac
